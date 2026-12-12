@@ -15,6 +15,7 @@ import smtplib
 from email.message import EmailMessage
 from datetime import datetime, timedelta
 import qrcode
+import hmac
 try:
     from sheet_pages import load_lookups, draw_sample_sheet
     HAVE_SHEETS = True
@@ -51,6 +52,9 @@ SMTP_PORT = 587
 SMTP_USER = ""
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 SMTP_FROM = SMTP_USER
+
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")   # needed to delete records; empty = deleting is turned off
+DELETED_LOG = "deleted_samples.csv"       # every deleted row is appended here (with DeletedAt) so it can be recovered
 
 RELEASE_CODE = "RELEASE"                  # scan this code to release the active sample
 
@@ -123,6 +127,8 @@ HELP_ENTRIES = [
     ("Print sample sheets", "Click rows in the table, then click this to print a field sheet for each sample.",
      "sample sheet field sheet data sheet paper print", "#download_sheets", "Records"),
 ] if HAVE_SHEETS else []) + [
+    ("Delete records", f"Click rows in the table, then click Delete Selected Rows and enter the admin password. Deleted rows are saved to {DELETED_LOG}.",
+     "delete remove erase wrong mistake duplicate record row sample admin password", "#delete_rows", "Records"),
     ("Mark tests complete", "Click Complete Tests, pick the project and test, tick the samples and save.",
      "complete finish done tested mark results finished analysis", "#cl_open", "Incomplete Tests"),
     ("Mark tests complete by scanning", "Scan the sample's QR code, tick the tests that are finished in the window that opens, then Save.",
@@ -219,6 +225,21 @@ def update_samples(ids, **fields):
     with closing(_db()) as con, con:
         con.executemany(f"UPDATE samples SET {sets} WHERE id = ?", [(*vals, i) for i in ids])
     request_export()
+
+
+def delete_samples(ids):
+    """Delete the given row ids (DataFrame index = DB id); the deleted rows are appended to DELETED_LOG first."""
+    ids = [int(i) for i in ids]
+    if not ids:
+        return 0
+    marks = ", ".join("?" * len(ids))
+    with closing(_db()) as con, con:
+        gone = pd.read_sql_query(f"SELECT * FROM samples WHERE id IN ({marks})", con, params=ids)
+        gone["DeletedAt"] = datetime.now().isoformat(timespec="seconds")
+        gone.to_csv(DELETED_LOG, mode="a", index=False, header=not os.path.exists(DELETED_LOG))
+        n = con.execute(f"DELETE FROM samples WHERE id IN ({marks})", ids).rowcount
+    request_export()
+    return n
 
 
 def load_samples():
@@ -844,6 +865,7 @@ $(document).on('shiny:connected', focusScan);
                 ui.div(
                     ui.download_button("download_label", "Download Selected Labels"),
                     *([ui.download_button("download_sheets", "Download Sample Sheets")] if HAVE_SHEETS else []),
+                    ui.input_action_button("delete_rows", "Delete Selected Rows", class_="btn-outline-danger ms-auto"),
                     class_="d-flex gap-2",
                 ),
                 class_="pt-3",
@@ -990,6 +1012,49 @@ def server(input, output, session):
             ui.notification_show(f"Invalid date in {col}, cleared.", type="warning")
         samples.get().at[rid, col] = val
         update_samples([rid], **{col: val})
+
+    # ---------- delete records (admin password) ----------
+    delete_ids = reactive.Value([])
+
+    @reactive.Effect
+    @reactive.event(input.delete_rows)
+    def _():
+        if not ADMIN_PASSWORD:
+            ui.notification_show("Deleting is turned off: set the ADMIN_PASSWORD environment variable on the server.",
+                                 type="warning", duration=6)
+            return
+        sel = list(input.sample_table_selected_rows() or [])
+        if not sel:
+            ui.notification_show("Click the rows to delete in the table first.", type="warning", duration=3)
+            return
+        rows = view_df().iloc[sel]
+        delete_ids.set(list(rows.index))
+        ids = rows["SampleID"].astype(str) + " / " + rows["TestType"].fillna("").astype(str)
+        ui.modal_show(ui.modal(
+            ui.p(ui.tags.b(f"Delete {len(rows)} row{'s' if len(rows) != 1 else ''}? "),
+                 f"Deleted rows are copied to {DELETED_LOG}."),
+            ui.tags.ul(*[ui.tags.li(x) for x in ids.head(20)],
+                       *([ui.tags.li(f"... and {len(rows) - 20} more")] if len(rows) > 20 else []),
+                       class_="small"),
+            ui.input_password("delete_pw", "Admin password:", width="100%"),
+            title="Delete records",
+            footer=ui.TagList(ui.modal_button("Cancel"),
+                              ui.input_action_button("delete_confirm", "Delete", class_="btn-danger")),
+            easy_close=True,
+        ))
+
+    @reactive.Effect
+    @reactive.event(input.delete_confirm)
+    def _():
+        if not hmac.compare_digest(str(input.delete_pw() or "").encode(), ADMIN_PASSWORD.encode()):
+            ui.notification_show("Wrong password, nothing deleted.", type="error", duration=4)
+            ui.update_text("delete_pw", value="")
+            return
+        n = delete_samples(delete_ids.get())
+        delete_ids.set([])
+        samples.set(load_samples())
+        ui.modal_remove()
+        ui.notification_show(f"Deleted {n} row{'s' if n != 1 else ''}.", duration=3)
 
     # ---------- complete-tests window ----------
     def _get_complete_projects(df):
